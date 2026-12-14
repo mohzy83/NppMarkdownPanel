@@ -7,6 +7,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using TheArtOfDev.HtmlRenderer.WinForms.Utilities;
@@ -133,6 +134,7 @@ OUTLINE_SCRIPT_PLACEHOLDER
         const string MSG_NO_SUPPORTED_FILE_EXT = "<h3>The current file <u>{0}</u> has no valid Markdown file extension.</h3><div>Valid file extensions:{1}</div>";
 
         private Task<RenderResult> renderTask;
+        private CancellationTokenSource renderCts;
         private int renderGeneration;
 
         private string htmlContentForExport;
@@ -273,11 +275,12 @@ OUTLINE_SCRIPT_PLACEHOLDER
             webbrowserControl.RadioToggleAction = radioToggleHandler;
         }
 
-        private RenderResult RenderHtmlInternal(string currentText, string filepath)
+        private RenderResult RenderHtmlInternal(string currentText, string filepath, CancellationToken cancellationToken)
         {
             var defaultBodyStyle = "";
             var markdownStyleContent = GetCssContent();
             var htmlTemplate = settings.ShowOutline ? OUTLINE_HTML_BASE : DEFAULT_HTML_BASE;
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (!IsValidFileExtension(filepath))
             {
@@ -290,10 +293,12 @@ OUTLINE_SCRIPT_PLACEHOLDER
             }
 
             var resultForBrowser = markdownService.ConvertToHtml(currentText, filepath, true);
+            cancellationToken.ThrowIfCancellationRequested();
             var resultForExport = markdownService.ConvertToHtml(currentText, null, false);
 
             var markdownHtmlBrowser = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, resultForBrowser);
             var markdownHtmlFileExport = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, resultForExport);
+            cancellationToken.ThrowIfCancellationRequested();
             var markdownHtmlFileExportWithLightTheme = string.Format(htmlTemplate, Path.GetFileName(filepath), GetCssContent(true), defaultBodyStyle, resultForExport);
 
             if (settings.ShowOutline)
@@ -338,10 +343,17 @@ OUTLINE_SCRIPT_PLACEHOLDER
                 webbrowserControl.PrepareContentUpdate(preserveVerticalScrollPosition);
 
                 var context = TaskScheduler.FromCurrentSynchronizationContext();
-                renderTask = new Task<RenderResult>(() => RenderHtmlInternal(currentText, filepath));
+                // Cancel the previous render so rapid typing does not queue
+                // several conversions of the same document.
+                renderCts?.Cancel();
+                renderCts = new CancellationTokenSource();
+                var token = renderCts.Token;
+                renderTask = new Task<RenderResult>(() => RenderHtmlInternal(currentText, filepath, token), token);
                 renderTask.ContinueWith((renderedText) =>
                 {
                     if (cleanupStarted || myGeneration != renderGeneration)
+                        return;
+                    if (renderedText.IsCanceled)
                         return;
                     try
                     {
@@ -422,6 +434,9 @@ OUTLINE_SCRIPT_PLACEHOLDER
             // mermaid scripts. Otherwise the next successful render would take
             // the incremental path and silently stop rendering diagrams.
             var doc = string.Format(DEFAULT_HTML_BASE, "Markdown render error", cardStyle, "", body);
+            // Never leave stale HTML available for Save/Copy after a failure.
+            htmlContentForExport = doc;
+            htmlContentForExportWithLightTheme = doc;
             webbrowserControl.SetContent(doc, body, cardStyle, currentFilePath);
         }
 
@@ -545,6 +560,9 @@ OUTLINE_SCRIPT_PLACEHOLDER
         public void Cleanup()
         {
             cleanupStarted = true;
+            renderCts?.Cancel();
+            renderCts?.Dispose();
+            renderCts = null;
             if (renderTask != null)
             {
                 // Wait() rethrows a faulted task on the UI thread and used to

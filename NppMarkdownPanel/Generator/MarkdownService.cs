@@ -13,6 +13,7 @@ namespace NppMarkdownPanel.Generator
     {
         private const string INPUT_FILENAME_PLACEHOLDER = "%inputfile%";
         private const string OUTPUT_FILENAME_PLACEHOLDER = "%outputfile%";
+        private const int ProcessorTimeoutMilliseconds = 30000;
 
         private IMarkdownGenerator markdownGenerator;
 
@@ -43,26 +44,40 @@ namespace NppMarkdownPanel.Generator
                 try
                 {
                     File.WriteAllText(inputTempfilename, input);
-                    System.Diagnostics.Process process = new System.Diagnostics.Process();
-                    System.Diagnostics.ProcessStartInfo startInfo = new System.Diagnostics.ProcessStartInfo();
-                    startInfo.FileName = commandFilename;
                     string argumentsWithResolvedPlaceholders = arguments;
                     argumentsWithResolvedPlaceholders = argumentsWithResolvedPlaceholders.Replace(INPUT_FILENAME_PLACEHOLDER, "\"" + inputTempfilename + "\"");
                     argumentsWithResolvedPlaceholders = argumentsWithResolvedPlaceholders.Replace(OUTPUT_FILENAME_PLACEHOLDER, "\"" + outputTempfilename + "\"");
-                    startInfo.Arguments = argumentsWithResolvedPlaceholders;
-                    startInfo.WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden;
-                    process.StartInfo = startInfo;
-                    process.Start();
-                    process.WaitForExit();
+
+                    using (var process = new System.Diagnostics.Process())
+                    {
+                        var startInfo = new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = commandFilename,
+                            Arguments = argumentsWithResolvedPlaceholders,
+                            WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+                        };
+                        process.StartInfo = startInfo;
+                        process.Start();
+
+                        // A hung external tool used to block the render task
+                        // forever, leaving the preview stale with no feedback.
+                        if (!process.WaitForExit(ProcessorTimeoutMilliseconds))
+                        {
+                            try { process.Kill(); } catch (Exception) { }
+                            throw new TimeoutException("External processor did not finish within " +
+                                (ProcessorTimeoutMilliseconds / 1000) + " seconds");
+                        }
+                    }
+
                     if (File.Exists(outputTempfilename))
                     {
-                        var processedOutput = File.ReadAllText(outputTempfilename);
-                        result = processedOutput;
+                        result = File.ReadAllText(outputTempfilename);
                     }
                 }
                 catch (Exception e)
                 {
-                    result = string.Format("Error executing Pre/Postprocessor [{0}] with arguments [{1}] " + e.Message, commandFilename, arguments);
+                    result = string.Format("Error executing Pre/Postprocessor [{0}] with arguments [{1}]: {2}",
+                        commandFilename, arguments, e.Message);
                 }
                 finally
                 {
