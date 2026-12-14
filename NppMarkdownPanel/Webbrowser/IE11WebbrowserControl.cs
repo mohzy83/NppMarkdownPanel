@@ -49,6 +49,9 @@ namespace NppMarkdownPanel.Webbrowser
 
         public void Dispose()
         {
+            webBrowserPreview?.Dispose();
+            webBrowserPreview = null;
+            webViewInitialized = false;
         }
 
         public void AddToHost(Control host)

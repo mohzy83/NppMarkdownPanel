@@ -17,14 +17,18 @@ namespace MarkdigWrapper
 {
     public class MarkdigMarkdownGenerator
     {
-        private static readonly HtmlSanitizer htmlSanitizer = new HtmlSanitizer();
+        private static readonly HtmlSanitizer htmlSanitizer = CreateSanitizer();
 
-        public MarkdigMarkdownGenerator()
+        private static HtmlSanitizer CreateSanitizer()
         {
-            htmlSanitizer.AllowedAttributes.Add("data-line");
-            htmlSanitizer.AllowedAttributes.Add("class");
-            htmlSanitizer.AllowedAttributes.Add("id");
-            htmlSanitizer.AllowedSchemes.Add("file");
+            // Configure once: the instance is shared, so mutating its allowlists
+            // from each constructor call added duplicates and was not thread-safe.
+            var sanitizer = new HtmlSanitizer();
+            sanitizer.AllowedAttributes.Add("data-line");
+            sanitizer.AllowedAttributes.Add("class");
+            sanitizer.AllowedAttributes.Add("id");
+            sanitizer.AllowedSchemes.Add("file");
+            return sanitizer;
         }
 
         public string ConvertToHtml(string markDownText, string filepath, bool supportEscapeCharsInUris)

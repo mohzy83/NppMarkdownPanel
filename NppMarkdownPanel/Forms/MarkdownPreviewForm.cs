@@ -23,7 +23,7 @@ namespace NppMarkdownPanel.Forms
                     <meta http-equiv=""X-UA-Compatible"" content=""IE=edge""></meta>
                     <meta http-equiv=""content-type"" content=""text/html; charset=utf-8""></meta>
                     <title>{0}</title>
-                    <style type=""text/css"">
+                    <style type=""text/css"" id=""md-preview-style"">
                     {1}
                     </style>
                     <script src=""https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"" onerror=""this.remove();""></script>
@@ -47,7 +47,7 @@ namespace NppMarkdownPanel.Forms
                     <meta http-equiv=""X-UA-Compatible"" content=""IE=edge""></meta>
                     <meta http-equiv=""content-type"" content=""text/html; charset=utf-8""></meta>
                     <title>{0}</title>
-                    <style type=""text/css"">
+                    <style type=""text/css"" id=""md-preview-style"">
                     {1}
                     </style>
                     <script src=""https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"" onerror=""this.remove();""></script>
@@ -279,7 +279,7 @@ OUTLINE_SCRIPT_PLACEHOLDER
             var markdownStyleContent = GetCssContent();
             var htmlTemplate = settings.ShowOutline ? OUTLINE_HTML_BASE : DEFAULT_HTML_BASE;
 
-            if (!IsValidFileExtension(currentFilePath))
+            if (!IsValidFileExtension(filepath))
             {
                 var invalidExtensionMessageBody = string.Format(MSG_NO_SUPPORTED_FILE_EXT, Path.GetFileName(filepath), settings.SupportedFileExt);
                 var invalidExtensionMessage = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, invalidExtensionMessageBody);
@@ -375,11 +375,21 @@ OUTLINE_SCRIPT_PLACEHOLDER
                         }
                         webbrowserControl.SetZoomLevel(settings.ZoomLevel);
                     }
-                    catch (Exception)
+                    catch (Exception ex)
                     {
                         // The continuation must never throw — an unhandled
                         // exception here would drop this and all subsequent
-                        // preview updates.
+                        // preview updates. Surface the failure instead of
+                        // silently leaving stale content on screen.
+                        try
+                        {
+                            ShowRenderErrorCard(ex.Message);
+                        }
+                        catch (Exception)
+                        {
+                            // The viewer itself may be unavailable; no further
+                            // recovery is possible from here.
+                        }
                     }
 
                 }, context);
@@ -408,9 +418,10 @@ OUTLINE_SCRIPT_PLACEHOLDER
                        "<h3 style=\"margin:0 0 8px 0;color:#a94442;font-size:15px;\">Markdown render error</h3>" +
                        "<pre style=\"white-space:pre-wrap;margin:0;font-family:Consolas,'Courier New',monospace;" +
                        "font-size:12px;color:#666;\">" + encoded + "</pre></div>";
-            var doc = "<!DOCTYPE html><html><head><meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\">" +
-                      "<style type=\"text/css\" id=\"md-preview-style\">" + cardStyle + "</style>" +
-                      "</head><body class=\"markdown-body\">" + body + "</body></html>";
+            // Reuse the regular page template so the head still contains the
+            // mermaid scripts. Otherwise the next successful render would take
+            // the incremental path and silently stop rendering diagrams.
+            var doc = string.Format(DEFAULT_HTML_BASE, "Markdown render error", cardStyle, "", body);
             webbrowserControl.SetContent(doc, body, cardStyle, currentFilePath);
         }
 
@@ -425,8 +436,10 @@ OUTLINE_SCRIPT_PLACEHOLDER
             Bitmap bm = webbrowserControl.MakeScreenshot();
             if (bm != null)
             {
+                var previous = pictureBoxScreenshot.Image;
                 pictureBoxScreenshot.Image = bm;
                 pictureBoxScreenshot.Visible = true;
+                previous?.Dispose();
             }
 
         }
@@ -534,13 +547,22 @@ OUTLINE_SCRIPT_PLACEHOLDER
             cleanupStarted = true;
             if (renderTask != null)
             {
-                renderTask.Wait();
+                // Wait() rethrows a faulted task on the UI thread and used to
+                // abort cleanup before the browser was disposed. Observe the
+                // exception without blocking shutdown instead.
+                var task = renderTask;
                 renderTask = null;
+                task.ContinueWith(t => GC.KeepAlive(t.Exception), TaskContinuationOptions.OnlyOnFaulted);
             }
             if (webview2Instance != null)
             {
                 webview2Instance.Dispose();
                 webview2Instance = null;
+            }
+            if (webview1Instance != null)
+            {
+                webview1Instance.Dispose();
+                webview1Instance = null;
             }
         }
 
