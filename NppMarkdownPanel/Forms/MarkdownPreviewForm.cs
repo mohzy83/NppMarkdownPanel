@@ -7,6 +7,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using TheArtOfDev.HtmlRenderer.WinForms.Utilities;
@@ -23,7 +24,7 @@ namespace NppMarkdownPanel.Forms
                     <meta http-equiv=""X-UA-Compatible"" content=""IE=edge""></meta>
                     <meta http-equiv=""content-type"" content=""text/html; charset=utf-8""></meta>
                     <title>{0}</title>
-                    <style type=""text/css"">
+                    <style type=""text/css"" id=""md-preview-style"">
                     {1}
                     </style>
                     <script src=""https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"" onerror=""this.remove();""></script>
@@ -47,7 +48,7 @@ namespace NppMarkdownPanel.Forms
                     <meta http-equiv=""X-UA-Compatible"" content=""IE=edge""></meta>
                     <meta http-equiv=""content-type"" content=""text/html; charset=utf-8""></meta>
                     <title>{0}</title>
-                    <style type=""text/css"">
+                    <style type=""text/css"" id=""md-preview-style"">
                     {1}
                     </style>
                     <script src=""https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"" onerror=""this.remove();""></script>
@@ -133,6 +134,7 @@ OUTLINE_SCRIPT_PLACEHOLDER
         const string MSG_NO_SUPPORTED_FILE_EXT = "<h3>The current file <u>{0}</u> has no valid Markdown file extension.</h3><div>Valid file extensions:{1}</div>";
 
         private Task<RenderResult> renderTask;
+        private CancellationTokenSource renderCts;
         private int renderGeneration;
 
         private string htmlContentForExport;
@@ -273,13 +275,14 @@ OUTLINE_SCRIPT_PLACEHOLDER
             webbrowserControl.RadioToggleAction = radioToggleHandler;
         }
 
-        private RenderResult RenderHtmlInternal(string currentText, string filepath)
+        private RenderResult RenderHtmlInternal(string currentText, string filepath, CancellationToken cancellationToken)
         {
             var defaultBodyStyle = "";
             var markdownStyleContent = GetCssContent();
             var htmlTemplate = settings.ShowOutline ? OUTLINE_HTML_BASE : DEFAULT_HTML_BASE;
+            cancellationToken.ThrowIfCancellationRequested();
 
-            if (!IsValidFileExtension(currentFilePath))
+            if (!IsValidFileExtension(filepath))
             {
                 var invalidExtensionMessageBody = string.Format(MSG_NO_SUPPORTED_FILE_EXT, Path.GetFileName(filepath), settings.SupportedFileExt);
                 var invalidExtensionMessage = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, invalidExtensionMessageBody);
@@ -290,10 +293,12 @@ OUTLINE_SCRIPT_PLACEHOLDER
             }
 
             var resultForBrowser = markdownService.ConvertToHtml(currentText, filepath, true);
+            cancellationToken.ThrowIfCancellationRequested();
             var resultForExport = markdownService.ConvertToHtml(currentText, null, false);
 
             var markdownHtmlBrowser = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, resultForBrowser);
             var markdownHtmlFileExport = string.Format(htmlTemplate, Path.GetFileName(filepath), markdownStyleContent, defaultBodyStyle, resultForExport);
+            cancellationToken.ThrowIfCancellationRequested();
             var markdownHtmlFileExportWithLightTheme = string.Format(htmlTemplate, Path.GetFileName(filepath), GetCssContent(true), defaultBodyStyle, resultForExport);
 
             if (settings.ShowOutline)
@@ -338,11 +343,35 @@ OUTLINE_SCRIPT_PLACEHOLDER
                 webbrowserControl.PrepareContentUpdate(preserveVerticalScrollPosition);
 
                 var context = TaskScheduler.FromCurrentSynchronizationContext();
-                renderTask = new Task<RenderResult>(() => RenderHtmlInternal(currentText, filepath));
+                // Cancel the previous render so rapid typing does not queue
+                // several conversions of the same document.
+                renderCts?.Cancel();
+                renderCts = new CancellationTokenSource();
+                var token = renderCts.Token;
+                renderTask = new Task<RenderResult>(() => RenderHtmlInternal(currentText, filepath, token), token);
                 renderTask.ContinueWith((renderedText) =>
                 {
-                    if (!cleanupStarted && myGeneration == renderGeneration)
+                    if (cleanupStarted || myGeneration != renderGeneration)
+                        return;
+                    if (renderedText.IsCanceled)
+                        return;
+                    try
                     {
+                        if (renderedText.IsFaulted)
+                        {
+                            // The render task failed (CSS read error, external
+                            // pre/post processor, ...). Accessing .Result would
+                            // throw inside the continuation and silently freeze
+                            // the preview on stale content — show an error card
+                            // explaining the failure instead.
+                            var exception = renderedText.Exception;
+                            var reason = exception != null && exception.InnerException != null
+                                ? exception.InnerException.Message
+                                : (exception != null ? exception.Message : "unknown error");
+                            ShowRenderErrorCard(reason);
+                            return;
+                        }
+
                         webbrowserControl.SetContent(renderedText.Result.ResultForBrowser, renderedText.Result.ResultBody, renderedText.Result.ResultStyle, currentFilePath);
                         htmlContentForExport = renderedText.Result.ResultForExport;
                         htmlContentForExportWithLightTheme = renderedText.Result.ResultForExportWithLightTheme;
@@ -358,6 +387,22 @@ OUTLINE_SCRIPT_PLACEHOLDER
                         }
                         webbrowserControl.SetZoomLevel(settings.ZoomLevel);
                     }
+                    catch (Exception ex)
+                    {
+                        // The continuation must never throw — an unhandled
+                        // exception here would drop this and all subsequent
+                        // preview updates. Surface the failure instead of
+                        // silently leaving stale content on screen.
+                        try
+                        {
+                            ShowRenderErrorCard(ex.Message);
+                        }
+                        catch (Exception)
+                        {
+                            // The viewer itself may be unavailable; no further
+                            // recovery is possible from here.
+                        }
+                    }
 
                 }, context);
                 renderTask.Start();
@@ -371,7 +416,32 @@ OUTLINE_SCRIPT_PLACEHOLDER
         }
 
         /// <summary>
-        /// Makes and displays a screenshot of the current browser content to prevent it from flickering 
+        /// Shows a render-failure card replacing the preview content, so the
+        /// user sees why the preview stopped updating instead of being left
+        /// on stale content. The body keeps the markdown-body class so the
+        /// next successful render can seamlessly use the incremental path.
+        /// </summary>
+        private void ShowRenderErrorCard(string reason)
+        {
+            const string cardStyle = "body{margin:0;padding:16px;background:#fff;}";
+            var encoded = System.Net.WebUtility.HtmlEncode(reason ?? "");
+            var body = "<div style=\"max-width:680px;margin:2em auto;padding:12px 18px;border:1px solid #d9534f;" +
+                       "border-radius:6px;background:#fdf2f2;color:#333;font-family:'Segoe UI',Arial,sans-serif;\">" +
+                       "<h3 style=\"margin:0 0 8px 0;color:#a94442;font-size:15px;\">Markdown render error</h3>" +
+                       "<pre style=\"white-space:pre-wrap;margin:0;font-family:Consolas,'Courier New',monospace;" +
+                       "font-size:12px;color:#666;\">" + encoded + "</pre></div>";
+            // Reuse the regular page template so the head still contains the
+            // mermaid scripts. Otherwise the next successful render would take
+            // the incremental path and silently stop rendering diagrams.
+            var doc = string.Format(DEFAULT_HTML_BASE, "Markdown render error", cardStyle, "", body);
+            // Never leave stale HTML available for Save/Copy after a failure.
+            htmlContentForExport = doc;
+            htmlContentForExportWithLightTheme = doc;
+            webbrowserControl.SetContent(doc, body, cardStyle, currentFilePath);
+        }
+
+        /// <summary>
+        /// Makes and displays a screenshot of the current browser content to prevent it from flickering
         /// while loading updated content
         /// </summary>
         private void MakeAndDisplayScreenShot()
@@ -381,8 +451,10 @@ OUTLINE_SCRIPT_PLACEHOLDER
             Bitmap bm = webbrowserControl.MakeScreenshot();
             if (bm != null)
             {
+                var previous = pictureBoxScreenshot.Image;
                 pictureBoxScreenshot.Image = bm;
                 pictureBoxScreenshot.Visible = true;
+                previous?.Dispose();
             }
 
         }
@@ -488,15 +560,27 @@ OUTLINE_SCRIPT_PLACEHOLDER
         public void Cleanup()
         {
             cleanupStarted = true;
+            renderCts?.Cancel();
+            renderCts?.Dispose();
+            renderCts = null;
             if (renderTask != null)
             {
-                renderTask.Wait();
+                // Wait() rethrows a faulted task on the UI thread and used to
+                // abort cleanup before the browser was disposed. Observe the
+                // exception without blocking shutdown instead.
+                var task = renderTask;
                 renderTask = null;
+                task.ContinueWith(t => GC.KeepAlive(t.Exception), TaskContinuationOptions.OnlyOnFaulted);
             }
             if (webview2Instance != null)
             {
                 webview2Instance.Dispose();
                 webview2Instance = null;
+            }
+            if (webview1Instance != null)
+            {
+                webview1Instance.Dispose();
+                webview1Instance = null;
             }
         }
 
